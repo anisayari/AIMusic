@@ -8,7 +8,12 @@ import pandas as pd
 from sklearn.model_selection import train_test_split
 from sklearn.preprocessing import LabelEncoder, StandardScaler
 
-from audio_features import FEATURES, extract_features_from_a_song, save_table
+from audio_features import (
+    FEATURES,
+    extract_features_from_a_song,
+    read_table,
+    save_table,
+)
 
 ROOT = Path(__file__).resolve().parent
 SEED = 42
@@ -130,6 +135,15 @@ def train_and_predict(table, examples, backend="keras"):
         raise ValueError("Prediction features must be finite after scaling")
 
     if backend == "keras":
+        # Keras normally converts these float64 matrices to float32. Finite
+        # values outside that range would silently turn into infinities.
+        limit = np.finfo(np.float32).max
+        if any(
+            not np.all(np.abs(matrix) <= limit) for matrix in (train, test, samples)
+        ):
+            raise ValueError(
+                "Scaled features exceed the finite float32 range for Keras"
+            )
         from keras import Input, Sequential, layers, utils
 
         utils.set_random_seed(SEED)
@@ -148,7 +162,9 @@ def train_and_predict(table, examples, backend="keras"):
             metrics=["accuracy"],
         )
         model.fit(train, y_train, epochs=15, batch_size=128)
-        _, accuracy = model.evaluate(test, y_test, verbose=0)
+        loss, accuracy = model.evaluate(test, y_test, verbose=0)
+        if not np.isfinite(loss):
+            raise ValueError("Keras returned a non-finite evaluation loss")
         probabilities = model.predict(samples, verbose=0)
     elif backend == "sklearn":
         from sklearn.linear_model import LogisticRegression
@@ -158,6 +174,18 @@ def train_and_predict(table, examples, backend="keras"):
         probabilities = model.predict_proba(samples)
     else:
         raise ValueError("Unknown classifier backend")
+    if not np.isfinite(accuracy) or not 0 <= accuracy <= 1:
+        raise ValueError("Invalid held-out accuracy")
+    # argmax alone returns a class even for a row of NaNs.
+    probabilities = np.asarray(probabilities)
+    if (
+        probabilities.shape != (len(samples), len(encoder.classes_))
+        or not np.isfinite(probabilities).all()
+        or (probabilities < 0).any()
+        or (probabilities > 1).any()
+        or not np.allclose(probabilities.sum(axis=1), 1)
+    ):
+        raise ValueError("Classifier returned invalid probabilities")
     predictions = encoder.inverse_transform(probabilities.argmax(axis=1))
     return accuracy, predictions
 
@@ -170,12 +198,8 @@ def main():
     args = parser.parse_args()
     try:
         accuracy, predictions = train_and_predict(
-            pd.read_csv(
-                args.tracks,
-                sep=";",
-                dtype={"uuid": "string", "videoID_youtube": "string"},
-            ),
-            pd.read_csv(args.examples, sep=";"),
+            read_table(args.tracks),
+            read_table(args.examples),
             args.backend,
         )
     except (OSError, ValueError, ImportError) as error:

@@ -13,7 +13,12 @@ from pathlib import Path
 import pandas as pd
 from tqdm import tqdm
 
-from audio_features import FEATURES, extract_features_from_a_song, save_table
+from audio_features import (
+    FEATURES,
+    extract_features_from_a_song,
+    read_table,
+    save_table,
+)
 
 
 def normalize(x, axis=0):
@@ -91,10 +96,14 @@ def measure_recording(audio_path):
         return None
 
 
-def get_data_from_sound(row, music_dir="data/music"):
-    if valid_measurements(row) and float(row["spec_cent"]) != float(
+def reusable_measurements(row):
+    return valid_measurements(row) and float(row["spec_cent"]) != float(
         row["spec_rolloff"]
-    ):
+    )
+
+
+def get_data_from_sound(row, music_dir="data/music"):
+    if reusable_measurements(row):
         return row
     audio_path = recording_path(row, music_dir)
     if audio_path is None or not audio_path.is_file():
@@ -266,29 +275,71 @@ def get_video_id_from_youtube(df):
     return df
 
 
+def _restore_measurements(table, previous):
+    """Reuse a separate export only when every source row still matches."""
+    metadata = table.drop(columns=MEASUREMENTS, errors="ignore")
+    saved = previous.drop(columns=MEASUREMENTS, errors="ignore")
+    if not metadata.equals(saved):
+        raise ValueError(
+            "Existing output contains different track metadata or row order. "
+            "Choose a new --output path."
+        )
+    if table.empty or not all(name in previous for name in MEASUREMENTS):
+        return
+    for name in MEASUREMENTS:
+        if name not in table:
+            table[name] = ""
+    cached = previous[MEASUREMENTS].apply(reusable_measurements, axis=1)
+    needed = ~table[MEASUREMENTS].apply(reusable_measurements, axis=1)
+    restore = cached & needed
+    table.loc[restore, MEASUREMENTS] = previous.loc[restore, MEASUREMENTS]
+
+
 def update_dataset(tracks_file, music_dir="data/music", *, download=False, output=None):
     """Keep identifiers and unavailable recordings intact, including leading zeroes."""
     tracks_file = Path(tracks_file)
     destination = tracks_file if output is None else Path(output)
-    table = pd.read_csv(tracks_file, sep=";", dtype=str, keep_default_na=False)
+    table = read_table(tracks_file)
     required = ["style", "uuid"] + (["videoID_youtube"] if download else [])
     missing = [key for key in required if key not in table]
     if missing:
         raise ValueError(f"Missing columns: {', '.join(missing)}")
 
-    changed = 0
-    for index, row in tqdm(table.iterrows(), total=len(table)):
-        if download:
-            get_youtube_music(row, music_dir)
-        updated = get_data_from_sound(row, music_dir)
-        if updated is row:
-            continue
-        for key in MEASUREMENTS:
-            table.at[index, key] = updated[key]
-        changed += 1
-    if changed or destination.resolve() != tracks_file.resolve():
+    separate = destination.resolve() != tracks_file.resolve()
+    previous = None
+    if separate and destination.exists():
+        previous = read_table(destination)
+        _restore_measurements(table, previous)
+
+    completed = {}
+
+    def save_progress():
+        # Commit entire rows only. A keyboard interrupt during extraction
+        # must not leave the active recording with a mix of old and new values.
+        for index, measurements in completed.items():
+            for key, value in measurements.items():
+                table.at[index, key] = value
         save_table(table, destination)
-    return changed
+
+    try:
+        for index, row in tqdm(table.iterrows(), total=len(table)):
+            if download:
+                get_youtube_music(row, music_dir)
+            updated = get_data_from_sound(row, music_dir)
+            if updated is not row:
+                # Preserve the exact value of float32 descriptors regardless
+                # of whether pandas just created or reloaded the CSV column.
+                completed[index] = {
+                    key: repr(float(updated[key])).removesuffix(".0")
+                    for key in MEASUREMENTS
+                }
+    except KeyboardInterrupt:
+        if completed:
+            save_progress()
+        raise
+    if completed or (separate and not table.equals(previous)):
+        save_progress()
+    return len(completed)
 
 
 if __name__ == "__main__":
@@ -305,6 +356,10 @@ if __name__ == "__main__":
     try:
         count = update_dataset(
             args.tracks, args.music_dir, download=args.download, output=args.output
+        )
+    except KeyboardInterrupt:
+        parser.exit(
+            130, "Interrupted. Repeat the command to reuse saved measurements.\n"
         )
     except (OSError, ValueError, ImportError) as error:
         parser.error(str(error))
