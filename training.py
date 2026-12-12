@@ -1,140 +1,126 @@
+"""Train a genre classifier and predict from a table of measured features."""
+
+import argparse
+from pathlib import Path
+
+import numpy as np
 import pandas as pd
-# Preprocessing
 from sklearn.model_selection import train_test_split
 from sklearn.preprocessing import LabelEncoder, StandardScaler
-#Keras
-import keras
-import numpy as np
-from keras import models
-from keras import layers
-import librosa
-import os
 
-def extract_features_from_a_song(x,sr,name_of_song):
-    dict_features = {}
-    #---------------spectral_centroid
-    spectral_centroids = librosa.feature.spectral_centroid(x, sr=sr)
-    dict_features['spec_cent'] = np.mean(spectral_centroids)
-    #spectral_centroids.shape
-    # Computing the time variable for visualization
-    # frames = range(len(spectral_centroids))
-    #t = librosa.frames_to_time(frames)
-    # Plotting the Spectral Centroid along the waveform
-    #librosa.display.waveplot(x, sr=sr, alpha=0.4)
-    #plt.plot(t, normalize(spectral_centroids), color='r')
-    #plt.savefig('data/images/spectral_centroid/spectral_centroid_{}.png'.format(name_of_song))
-    #plt.clf()
-    #---------------spectral_roll_off
-    spectral_rolloff = librosa.feature.spectral_rolloff(x,sr=sr)
-    dict_features['spec_rolloff'] = np.mean(spectral_rolloff)
+from audio_features import FEATURES, extract_features_from_a_song
 
-    #librosa.display.waveplot(x, sr=sr, alpha=0.4)
-    # plt.plot(t, normalize(spectral_rolloff), color='r')
-    #plt.savefig('data/images/spectral_centroid/spectral_rolloff_{}.png'.format(name_of_song))
-    #plt.clf()
-    # ---------------spectral_bandwith
-    spectral_bw = librosa.feature.spectral_bandwidth(x, sr=sr)
-    dict_features['spec_bw'] = np.mean(spectral_bw)
-    # ---------------zero_cross_rating
-    zcr = librosa.feature.zero_crossing_rate(x)
-    dict_features['zcr'] = np.mean(zcr)
-    #---------------MFCC
-    mfcc = librosa.feature.mfcc(x, sr=sr)
-    dict_features['mfcc'] = np.mean(mfcc)
-    # Displaying  the MFCCs:
+ROOT = Path(__file__).resolve().parent
+SEED = 42
 
-    #librosa.display.specshow(sklearn.preprocessing.scale(mfcc, axis=1), sr=sr, x_axis='time')
-    #plt.savefig('data/images/mfcc/mfcc_scaled_{}.png'.format(name_of_song))
-    #plt.clf()
-    #---------------chroma_frequencies
-    chroma_stft = librosa.feature.chroma_stft(x, sr=sr)
-    dict_features['chroma_stft'] = np.mean(chroma_stft)
-    #plt.figure(figsize=(15, 5))
-    #librosa.display.specshow(chroma_stft , x_axis='time', y_axis='chroma', hop_length=hop_length, cmap='coolwarm')
-    #plt.savefig('data/images/chroma_frequencies/chroma_frequencies_{}.png'.format(name_of_song))
-    #plt.clf()
-
-    return dict_features
 
 def run_on_oldtow():
-    dict_features = {}
-    dict_features['chroma_stft'] = 0
-    dict_features['mfcc'] = 0
-    dict_features['spec_cent'] = 0
-    dict_features['spec_rolloff'] = 0
-    dict_features['spec_bw'] = 0
-    dict_features['zcr'] = 0
-    audio_path = 'Old_Town_Road.mp3'
-    exists = os.path.isfile(audio_path)
-    if exists :
-        x, sr = librosa.load(audio_path)
-        uuid = 'oldtownroad'
-        try:
-            pass
-            #create_waveform_image(x, sr, uuid)
-        except OverflowError:
-            print('Cannot save waveform file for',uuid)
-        try:
-            pass
-            #create_spectrogram_image(x,sr,uuid)
-        except OverflowError:
-            print('Cannot save spectogram file for',uuid)
-        try:
-            dict_features = extract_features_from_a_song(x,sr, uuid)
-        except OverflowError:
-            print('Cannot run features extract for',uuid)
-        print('{} DONE'.format(uuid))
-    print(dict_features)
-    oldtown = pd.DataFrame(dict_features, index=[0])
-    oldtown.to_csv('oldtown.csv',header=True,index=False,sep=";")
-    return oldtown
+    """Regenerate the sample from a local recording, without zero placeholders."""
+    import librosa
 
-#run_on_oldtow()
+    x, sr = librosa.load("Old_Town_Road.mp3")
+    result = pd.DataFrame([extract_features_from_a_song(x, sr)])
+    result.to_csv("oldtown.csv", index=False, sep=";")
+    return result
 
-data = pd.read_csv('data/tracks_list.csv',header=0,sep=";")
-data.head()
-# Dropping unneccesary columns
-data = data.drop(['uuid','artist','title_music','lastfm_music_url','lastfm_artist_url','videoID_youtube'],axis=1)
-data = data[data['spec_cent']!=0]
-genre_list = data['style']
-data = data.drop("style",axis=1)
-print(data.columns)
-encoder = LabelEncoder()
 
-y = encoder.fit_transform(genre_list)
-print(y)
+def prepare_data(table):
+    tracks = table.copy()
+    tracks[FEATURES] = tracks[FEATURES].apply(pd.to_numeric, errors="coerce")
+    valid = np.isfinite(tracks[FEATURES]).all(axis=1) & (tracks["spec_cent"] > 0)
+    tracks = tracks.loc[valid & tracks["style"].notna()].copy()
+    # Remove ambiguous examples rather than choosing an arbitrary genre.
+    for keys in (["videoID_youtube"], FEATURES):
+        if not set(keys).issubset(tracks.columns):
+            continue
+        known = tracks[keys].notna().all(axis=1) & tracks[keys].ne("missing").all(
+            axis=1
+        )
+        labels = tracks.loc[known].groupby(keys)["style"].transform("nunique")
+        tracks = tracks.drop(labels[labels > 1].index)
+        duplicates = tracks.loc[known.reindex(tracks.index)].duplicated(keys)
+        tracks = tracks.drop(duplicates[duplicates].index)
 
-scaler = StandardScaler()
-X = scaler.fit_transform(np.array(data, dtype = float))
-X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.2)
-model = models.Sequential()
-model.add(layers.Dense(256, activation='relu', input_shape=(X_train.shape[1],)))
-model.add(layers.Dense(128, activation='relu'))
-model.add(layers.Dense(64, activation='relu'))
-model.add(layers.Dense(10, activation='softmax'))
-model.compile(optimizer='adam',
-              loss='sparse_categorical_crossentropy',
-              metrics=['accuracy'])
-history = model.fit(X_train, y_train,epochs=15,batch_size=128)
-test_loss, test_acc = model.evaluate(X_test,y_test)
-print('test_acc: ',test_acc)
+    counts = tracks["style"].value_counts()
+    if len(counts) < 2 or counts.min() < 2:
+        raise ValueError(
+            "Provide at least two genres with two distinct recordings each"
+        )
+    encoder = LabelEncoder()
+    labels = encoder.fit_transform(tracks["style"])
+    train, test, y_train, y_test = train_test_split(
+        tracks[FEATURES],
+        labels,
+        test_size=max(len(counts), int(np.ceil(len(labels) * 0.2))),
+        stratify=labels,
+        random_state=SEED,
+    )
+    scaler = StandardScaler().fit(train)
+    return (
+        scaler.transform(train),
+        scaler.transform(test),
+        y_train,
+        y_test,
+        scaler,
+        encoder,
+    )
 
-model = models.Sequential()
-model.add(layers.Dense(512, activation='relu', input_shape=(X.shape[1],)))
-model.add(layers.Dense(256, activation='relu'))
-model.add(layers.Dense(128, activation='relu'))
-model.add(layers.Dense(64, activation='relu'))
-model.add(layers.Dense(10, activation='softmax'))
-model.compile(optimizer='adam',
-              loss='sparse_categorical_crossentropy',
-              metrics=['accuracy'])
-model.fit(X,y,epochs=15,batch_size=128)
 
-data_oldtown = pd.read_csv('oldtown.csv',header=0,sep=";")
-X_oldtown = np.array(data_oldtown, dtype = float)
-predictions = model.predict(X_oldtown)
-print(X_oldtown)
+def train_and_predict(table, examples, backend="keras"):
+    train, test, y_train, y_test, scaler, encoder = prepare_data(table)
+    # The same columns and fitted scaler must be used at inference.
+    samples = scaler.transform(examples[FEATURES].astype(float))
+    if not np.isfinite(samples).all():
+        raise ValueError("Prediction features must be finite")
 
-print(np.sum(predictions[0]))
-print(np.argmax(predictions[0]))
-print(model.predict_classes(X_oldtown))
+    if backend == "keras":
+        from keras import Input, Sequential, layers, utils
+
+        utils.set_random_seed(SEED)
+        model = Sequential(
+            [
+                Input(shape=(train.shape[1],)),
+                layers.Dense(256, activation="relu"),
+                layers.Dense(128, activation="relu"),
+                layers.Dense(64, activation="relu"),
+                layers.Dense(len(encoder.classes_), activation="softmax"),
+            ]
+        )
+        model.compile(
+            optimizer="adam",
+            loss="sparse_categorical_crossentropy",
+            metrics=["accuracy"],
+        )
+        model.fit(train, y_train, epochs=15, batch_size=128)
+        _, accuracy = model.evaluate(test, y_test, verbose=0)
+        probabilities = model.predict(samples, verbose=0)
+    elif backend == "sklearn":
+        from sklearn.linear_model import LogisticRegression
+
+        model = LogisticRegression(max_iter=500, random_state=SEED).fit(train, y_train)
+        accuracy = model.score(test, y_test)
+        probabilities = model.predict_proba(samples)
+    else:
+        raise ValueError("Unknown classifier backend")
+    predictions = encoder.inverse_transform(probabilities.argmax(axis=1))
+    return accuracy, predictions
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--tracks", type=Path, default=ROOT / "data/tracks_list.csv")
+    parser.add_argument("--examples", type=Path, default=ROOT / "oldtown.csv")
+    parser.add_argument("--backend", choices=["keras", "sklearn"], default="keras")
+    args = parser.parse_args()
+    accuracy, predictions = train_and_predict(
+        pd.read_csv(args.tracks, sep=";"),
+        pd.read_csv(args.examples, sep=";"),
+        args.backend,
+    )
+    print(f"Held-out accuracy: {accuracy:.2%}")
+    for genre in predictions:
+        print(genre)
+
+
+if __name__ == "__main__":
+    main()
