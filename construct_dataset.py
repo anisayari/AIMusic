@@ -2,6 +2,7 @@
 
 import argparse
 import csv
+import math
 import os
 import time
 import urllib.parse
@@ -12,7 +13,7 @@ from pathlib import Path
 import pandas as pd
 from tqdm import tqdm
 
-from audio_features import extract_features_from_a_song
+from audio_features import FEATURES, extract_features_from_a_song, save_table
 
 
 def normalize(x, axis=0):
@@ -28,7 +29,7 @@ def create_waveform_image(x, sr, uuid):
     Path("data/images/waveform").mkdir(parents=True, exist_ok=True)
     plt.figure(figsize=(14, 5))
     librosa.display.waveshow(x, sr=sr)
-    plt.savefig("data/images/waveform/waveform_{}.png".format(uuid))
+    plt.savefig(f"data/images/waveform/waveform_{uuid}.png")
     plt.close()
 
 
@@ -42,34 +43,78 @@ def create_spectrogram_image(x, sr, uuid):
     plt.figure(figsize=(14, 5))
     librosa.display.specshow(Xdb, sr=sr, x_axis="time", y_axis="hz")
     plt.colorbar()
-    plt.savefig("data/images/spectogram/spectrogram_{}.png".format(uuid))
+    plt.savefig(f"data/images/spectogram/spectrogram_{uuid}.png")
     plt.close()
 
 
-def get_data_from_sound(row):
-    audio_path = Path("data/music") / row["style"] / f"{row['uuid']}.mp3"
-    if not audio_path.is_file() or (
-        row["spec_cent"] > 0 and row["spec_cent"] != row["spec_rolloff"]
-    ):
-        return row
+MEASUREMENTS = [*FEATURES, "spec_rolloff"]
 
+
+def recording_path(row, music_dir):
+    parts = []
+    for field in ("style", "uuid"):
+        raw = row[field]
+        if pd.isna(raw):
+            return None
+        value = str(raw).strip()
+        if not value or value in {".", ".."} or "/" in value or "\\" in value:
+            return None
+        parts.append(value)
+    root = Path(music_dir)
+    recording = root / parts[0] / f"{parts[1]}.mp3"
+    return recording if recording.resolve().is_relative_to(root.resolve()) else None
+
+
+def valid_measurements(row):
+    try:
+        values = {key: float(row[key]) for key in MEASUREMENTS}
+    except (KeyError, ValueError, TypeError, OverflowError):
+        return False
+    return (
+        all(math.isfinite(value) for value in values.values())
+        and values["spec_cent"] > 0
+        and values["spec_rolloff"] > 0
+    )
+
+
+def measure_recording(audio_path):
     import librosa
+    from audioread.exceptions import DecodeError
+    from librosa.util.exceptions import ParameterError
 
     try:
         x, sr = librosa.load(audio_path)
-        features = extract_features_from_a_song(x, sr)
-    except (OSError, ValueError, OverflowError) as error:
-        print(f"Cannot analyse {row['uuid']}: {error}")
+        return extract_features_from_a_song(x, sr)
+    except (OSError, ValueError, OverflowError, DecodeError, ParameterError) as error:
+        detail = str(error) or type(error).__name__
+        print(f"Cannot analyse {audio_path.name}: {detail}")
+        return None
+
+
+def get_data_from_sound(row, music_dir="data/music"):
+    if valid_measurements(row) and float(row["spec_cent"]) != float(
+        row["spec_rolloff"]
+    ):
         return row
-    for name, value in features.items():
-        row[name] = value
-    return row
+    audio_path = recording_path(row, music_dir)
+    if audio_path is None or not audio_path.is_file():
+        return row
+    features = measure_recording(audio_path)
+    if features is None or not valid_measurements(features):
+        return row
+    updated = row.copy()
+    for name in MEASUREMENTS:
+        updated[name] = features[name]
+    return updated
 
 
-def get_youtube_music(row):
+def get_youtube_music(row, music_dir="data/music"):
     import youtube_dl
 
-    path = "data/music/{}/{}.mp3".format(row["style"], str(row["uuid"]))
+    recording = recording_path(row, music_dir)
+    if recording is None:
+        return
+    path = str(recording)
     exists = os.path.isfile(path)
     if exists:
         print("Already exist {}".format(row["uuid"]))
@@ -85,7 +130,7 @@ def get_youtube_music(row):
                 ],
             }
             with youtube_dl.YoutubeDL(ydl_opts) as ydl:
-                ydl.download(["https://www.youtube.com/watch?v={}".format(videoID)])
+                ydl.download([f"https://www.youtube.com/watch?v={videoID}"])
         except youtube_dl.utils.DownloadError:
             print("Cannot find Youtube Video for {}".format(str(row["uuid"])))
 
@@ -127,7 +172,7 @@ def build_dataset_by_tag(tag_list, output_file, df=None, df_passed=False):
                 }
             )
     combined = pd.concat([df, pd.DataFrame(rows)], ignore_index=True)
-    combined.to_csv(output_file, sep=";", index=False)
+    save_table(combined, output_file)
     return combined
 
 
@@ -221,18 +266,46 @@ def get_video_id_from_youtube(df):
     return df
 
 
+def update_dataset(tracks_file, music_dir="data/music", *, download=False, output=None):
+    """Keep identifiers and unavailable recordings intact, including leading zeroes."""
+    tracks_file = Path(tracks_file)
+    destination = tracks_file if output is None else Path(output)
+    table = pd.read_csv(tracks_file, sep=";", dtype=str, keep_default_na=False)
+    required = ["style", "uuid"] + (["videoID_youtube"] if download else [])
+    missing = [key for key in required if key not in table]
+    if missing:
+        raise ValueError(f"Missing columns: {', '.join(missing)}")
+
+    changed = 0
+    for index, row in tqdm(table.iterrows(), total=len(table)):
+        if download:
+            get_youtube_music(row, music_dir)
+        updated = get_data_from_sound(row, music_dir)
+        if updated is row:
+            continue
+        for key in MEASUREMENTS:
+            table.at[index, key] = updated[key]
+        changed += 1
+    if changed or destination.resolve() != tracks_file.resolve():
+        save_table(table, destination)
+    return changed
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--tracks", type=Path, default=Path("data/tracks_list.csv"))
+    parser.add_argument("--music-dir", type=Path, default=Path("data/music"))
+    parser.add_argument("--output", type=Path, help="Save a separate CSV")
     parser.add_argument(
         "--download",
         action="store_true",
         help="Fetch missing recordings before analysis",
     )
     args = parser.parse_args()
-    output_file = "data/tracks_list.csv"
-    df = pd.read_csv(output_file, sep=";", header=0)
-    tqdm.pandas()
-    if args.download:
-        df.progress_apply(get_youtube_music, axis=1)
-    df = df.progress_apply(get_data_from_sound, axis=1)
-    df.to_csv(output_file, sep=";", header=True, index=False)
+    try:
+        count = update_dataset(
+            args.tracks, args.music_dir, download=args.download, output=args.output
+        )
+    except (OSError, ValueError, ImportError) as error:
+        parser.error(str(error))
+    print(f"Updated recordings: {count}")
